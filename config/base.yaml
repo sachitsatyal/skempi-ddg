@@ -1,0 +1,49 @@
+seed: 0
+
+data:
+  skempi_csv: data/raw/skempi_v2.csv
+  pdb_dir: data/raw/pdbs
+  processed: data/processed/records.parquet
+  # Drop records with no usable affinity on either side, or |ddG| beyond this.
+  max_abs_ddg: 10.0
+  # SKEMPI reports some entries at non-standard temperature; default if missing.
+  default_temp_k: 298.15
+
+split:
+  strategy: group_pdb      # group_pdb | group_cluster | random (random = leakage, baseline only)
+  n_folds: 5
+  test_fraction: 0.15
+  # Holdout is carved out first, at complex level, and never touched until the end.
+
+model:
+  name: baseline          # baseline | esm_lora | gnn
+  esm_checkpoint: facebook/esm2_t33_650M_UR50D
+  # Drop to esm2_t30_150M_UR50D if the workstation has <24GB VRAM.
+  embed_layer: 33
+  head_hidden: 512
+  dropout: 0.2
+
+gnn:
+  interface_cutoff: 8.0   # angstroms, heavy-atom min distance across chains
+  knn: 16
+  radius: 12.0
+  n_layers: 3
+  hidden: 256
+
+train:
+  epochs: 40
+  batch_size: 64
+  lr: 1.0e-4
+  weight_decay: 0.01
+  patience: 8
+  ensemble_size: 5
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["query", "key", "value"]
+
+calibration:
+  alpha: 0.10             # 90% intervals
+  n_bins: 10

@@ -1,0 +1,15 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "ms-python.vscode-pylance",
+    "ms-python.debugpy",
+    "charliermarsh.ruff",
+    "ms-toolsai.jupyter",
+    "redhat.vscode-yaml",
+    "eamodio.gitlens"
+  ],
+  "unwantedRecommendations": [
+    "ms-python.pylint",
+    "ms-python.black-formatter"
+  ]
+}

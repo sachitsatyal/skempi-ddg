@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data: never committed. src/data/download.py regenerates all of it.
+data/raw/
+data/processed/
+*.pdb
+*.cif
+
+# Model weights and caches are large and reproducible from the configs.
+checkpoints/
+wandb/
+*.ckpt
+*.pt
+*.npz
+*.parquet
+
+# Runs: keep the numbers and the figures, drop the weights.
+# (*.pt and *.npz are already excluded above.)
+runs/**/*.failures.txt
+
+.DS_Store
+.env
+
+# setuptools editable-install metadata
+*.egg-info/

@@ -1,0 +1,56 @@
+# Deliberately leaky configuration.
+#
+# Identical to base.yaml except for the split strategy. Random splitting puts
+# mutations of the same complex on both sides, which is how most published
+# ddG numbers are produced. This config exists so the size of that effect can
+# be measured on this pipeline rather than asserted -- see RESULTS.md.
+#
+#     python -m src.train --config config/random.yaml --model baseline \
+#         --run-name baseline_random
+
+seed: 0
+
+data:
+  skempi_csv: data/raw/skempi_v2.csv
+  pdb_dir: data/raw/pdbs
+  processed: data/processed/records.parquet
+  embedding_cache: data/processed/esm_embeddings.pt
+  max_abs_ddg: 10.0
+  default_temp_k: 298.15
+
+split:
+  strategy: random        # <-- the only difference from base.yaml
+  n_folds: 5
+  test_fraction: 0.15
+
+model:
+  name: baseline
+  esm_checkpoint: facebook/esm2_t33_650M_UR50D
+  embed_layer: 33
+  head_hidden: 512
+  dropout: 0.2
+
+gnn:
+  interface_cutoff: 8.0
+  knn: 16
+  radius: 12.0
+  n_layers: 3
+  hidden: 256
+
+train:
+  epochs: 40
+  batch_size: 64
+  lr: 1.0e-4
+  weight_decay: 0.01
+  patience: 8
+  ensemble_size: 5
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["query", "key", "value"]
+
+calibration:
+  alpha: 0.10
+  n_bins: 10

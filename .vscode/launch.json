@@ -1,0 +1,107 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "1. Parse SKEMPI",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.data.parse_skempi",
+      "args": [
+        "--csv", "data/raw/skempi_v2.csv",
+        "--out", "data/processed/records.parquet"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "2. Make splits (group_pdb)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.data.splits",
+      "args": ["--strategy", "group_pdb"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "3. Build ESM embedding cache",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.data.embed",
+      "args": [
+        "--records", "data/processed/records.parquet",
+        "--pdb-dir", "data/raw/pdbs",
+        "--out", "data/processed/esm_embeddings.pt",
+        "--nodes"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "4a. Train baseline",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.train",
+      "args": ["--config", "config/base.yaml", "--model", "baseline", "--run-name", "baseline"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "4b. Train GNN (1 member, fast debug)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.train",
+      "args": [
+        "--config", "config/base.yaml",
+        "--model", "gnn",
+        "--ensemble", "1",
+        "--run-name", "gnn_debug"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "4c. Train LoRA",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.train",
+      "args": ["--config", "config/base.yaml", "--model", "esm_lora", "--run-name", "esm_lora"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "5. Evaluate run",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "src.evaluate",
+      "args": ["--run", "runs/baseline", "--config", "config/base.yaml"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "Debug: current file",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      "name": "Debug: pytest (stop on first failure)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["tests/", "-x", "-vv"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    }
+  ]
+}

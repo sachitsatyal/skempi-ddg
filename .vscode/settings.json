@@ -1,0 +1,49 @@
+{
+  // Interpreter: the venv you create at the repo root.
+  // Windows: change to ".venv\\Scripts\\python.exe"
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+
+  // Tests: pytest, discovered from tests/
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": ["tests"],
+  "python.testing.autoTestDiscoverOnSaveEnabled": true,
+
+  // `python -m src.train` needs the repo root importable.
+  "python.analysis.extraPaths": ["${workspaceFolder}"],
+  "python.analysis.typeCheckingMode": "basic",
+  "python.analysis.autoImportCompletions": true,
+
+  "editor.formatOnSave": true,
+  "editor.rulers": [100],
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.codeActionsOnSave": {
+      "source.organizeImports.ruff": "explicit"
+    }
+  },
+
+  // Keep the file tree readable: these are regenerated, never edited.
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/*.pyc": true,
+    ".pytest_cache": true,
+    ".ruff_cache": true
+  },
+  // Excluded from search but still visible in the tree — you will want to
+  // open data/processed/*.parquet occasionally, just never grep the PDBs.
+  "search.exclude": {
+    "data/raw/pdbs": true,
+    "runs/**/*.pt": true,
+    ".venv": true
+  },
+  "files.watcherExclude": {
+    "**/data/raw/**": true,
+    "**/runs/**": true,
+    "**/.venv/**": true
+  },
+
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "jupyter.notebookFileRoot": "${workspaceFolder}"
+}

@@ -1,0 +1,5 @@
+gradio>=4.44
+torch>=2.1
+numpy>=1.24
+fair-esm>=2.0.0
+biopython>=1.81

@@ -1,0 +1,21 @@
+# Normalise line endings: the repo stores LF, Windows checks out CRLF.
+* text=auto
+
+*.py   text diff=python
+*.md   text
+*.yaml text
+*.yml  text
+*.toml text
+*.json text
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+
+# Binary: never diff or normalise these.
+*.pt     binary
+*.ckpt   binary
+*.parquet binary
+*.npz    binary
+*.png    binary
+*.jpg    binary
+*.pdb    binary
+*.xlsx   binary
