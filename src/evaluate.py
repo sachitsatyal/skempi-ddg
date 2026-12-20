@@ -27,6 +27,7 @@ from .calibration.metrics import (
     interval_width,
     per_complex_spearman,
     point_metrics,
+    uncertainty_report,
 )
 
 
@@ -41,7 +42,10 @@ def figure_reliability(y, mu, sigma, out: Path, n_bins: int = 10) -> None:
     ax.plot(exp, obs, "o-", lw=1.8, label="model")
     ax.set_xlabel("expected coverage")
     ax.set_ylabel("observed coverage")
-    ax.set_title(f"Reliability (ECE = {expected_calibration_error(y, mu, sigma):.3f})")
+    ax.set_title(
+        f"Reliability, raw ensemble $\\sigma$ (ECE = "
+        f"{expected_calibration_error(y, mu, sigma):.3f})\nbefore conformal rescaling"
+    )
     ax.legend(frameon=False)
     fig.tight_layout()
     fig.savefig(out, dpi=200)
@@ -49,22 +53,49 @@ def figure_reliability(y, mu, sigma, out: Path, n_bins: int = 10) -> None:
 
 
 def figure_error_by_uncertainty(y, mu, sigma, out: Path) -> None:
+    """Three panels, because the obvious one panel is misleading on its own.
+
+    Left:   raw RMSE per sigma quintile, with the target spread overlaid. The
+            bars rising is NOT evidence of error-awareness if std(y) rises too.
+    Middle: RMSE normalised by each bin's own spread. This is the honest view.
+    Right:  raw vs partial Spearman(sigma, |error|), the latter controlling for
+            predicted magnitude.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    bins = error_by_uncertainty(y, mu, sigma, n_bins=5)
+    rep = uncertainty_report(y, mu, sigma, n_bins=5, n_boot=400)
+    bins = rep["bins"]
     x = np.arange(len(bins))
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(8.0, 3.6))
-    a1.bar(x, [b["rmse"] for b in bins], color="#4C72B0")
-    a1.set_xticks(x, [f"Q{b['bin'] + 1}" for b in bins])
-    a1.set_ylabel("RMSE (kcal/mol)")
-    a1.set_title("Error by uncertainty quintile")
-    rho = [b["spearman"] for b in bins]
-    a2.plot(x, rho, "o-", color="#C44E52")
-    a2.set_xticks(x, [f"Q{b['bin'] + 1}" for b in bins])
-    a2.set_ylabel("Spearman")
-    a2.set_title("Ranking quality by uncertainty")
+    labels = [f"Q{b['bin'] + 1}" for b in bins]
+
+    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(11.5, 3.6))
+
+    a1.bar(x - 0.2, [b["rmse"] for b in bins], width=0.4,
+           color="#4C72B0", label="RMSE")
+    a1.bar(x + 0.2, [b["std_y"] for b in bins], width=0.4,
+           color="#BBBBBB", label="std(y) in bin")
+    a1.set_xticks(x, labels)
+    a1.set_ylabel("kcal/mol")
+    a1.set_title("Raw error vs target spread")
+    a1.legend(frameon=False, fontsize=8)
+
+    ratios = [b["rmse_over_std"] for b in bins]
+    a2.plot(x, ratios, "o-", color="#55A868", lw=1.8)
+    a2.axhline(ratios[0], ls="--", lw=1, color="0.6")
+    a2.set_xticks(x, labels)
+    a2.set_ylabel("RMSE / std(y)")
+    a2.set_title("Normalised error\n(flat = no real degradation)")
+
+    a3.bar([0, 1], [rep["raw_rho"], rep["partial_rho"]],
+           color=["#BBBBBB", "#C44E52"])
+    a3.set_xticks([0, 1], ["raw", "partial\n(ctrl |pred|)"])
+    a3.set_ylabel(r"Spearman($\sigma$, |error|)")
+    a3.set_title("Error-awareness")
+    for i, v in enumerate([rep["raw_rho"], rep["partial_rho"]]):
+        a3.text(i, v, f"{v:.3f}", ha="center", va="bottom", fontsize=9)
+
     for ax in (a1, a2):
         ax.set_xlabel("confident  ->  uncertain")
     fig.tight_layout()
@@ -107,12 +138,20 @@ def main() -> None:
 
     oof = np.load(args.run / "oof.npz", allow_pickle=True)
     y_oof = oof["y"].astype(float)
-    mu_oof, sigma_oof = ensemble_statistics(oof["predictions"])
+    log_vars = oof["log_vars"] if "log_vars" in oof.files else None
+    mu_oof, sigma_oof = ensemble_statistics(oof["predictions"], log_vars)
 
     report: dict = {
+        "heteroscedastic": log_vars is not None,
         "oof": point_metrics(y_oof, mu_oof).as_dict(),
         "oof_per_complex": per_complex_spearman(y_oof, mu_oof, oof["complex_key"]),
+        "oof_uncertainty": uncertainty_report(y_oof, mu_oof, sigma_oof),
     }
+    if "n_mutations" in oof.files:
+        nm = oof["n_mutations"].astype(int)
+        for label, mask in (("single_point", nm == 1), ("multi_point", nm > 1)):
+            if mask.sum() > 20:
+                report[f"oof_{label}"] = point_metrics(y_oof[mask], mu_oof[mask]).as_dict()
     lo_ci, hi_ci = bootstrap_ci(y_oof, mu_oof, "spearman")
     report["oof"]["spearman_ci95"] = [lo_ci, hi_ci]
 
@@ -128,7 +167,8 @@ def main() -> None:
     if args.test_predictions is not None:
         test = np.load(args.test_predictions, allow_pickle=True)
         y_t = test["y"].astype(float)
-        mu_t, sigma_t = ensemble_statistics(test["predictions"])
+        test_lv = test["log_vars"] if "log_vars" in test.files else None
+        mu_t, sigma_t = ensemble_statistics(test["predictions"], test_lv)
 
         lo_s, hi_s = split_cp.predict(mu_t)
         lo_n, hi_n = norm_cp.predict(mu_t, sigma_t)
@@ -143,6 +183,7 @@ def main() -> None:
         report["test"]["width_split"] = interval_width(lo_s, hi_s)
         report["test"]["width_normalized"] = interval_width(lo_n, hi_n)
         report["test"]["error_by_uncertainty"] = error_by_uncertainty(y_t, mu_t, sigma_t)
+        report["test"]["uncertainty"] = uncertainty_report(y_t, mu_t, sigma_t)
 
         figure_reliability(y_t, mu_t, sigma_t, fig_dir / "reliability.png")
         figure_error_by_uncertainty(y_t, mu_t, sigma_t, fig_dir / "error_by_uncertainty.png")

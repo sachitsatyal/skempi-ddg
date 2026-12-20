@@ -30,6 +30,9 @@ class InterfaceGNN(nn.Module):
         dropout: float = 0.2,
         n_rbf: int = 16,
         cutoff: float = 12.0,
+        heteroscedastic: bool = False,
+        min_logvar: float = -7.0,
+        max_logvar: float = 3.0,
     ):
         super().__init__()
         from torch_geometric.nn import GINEConv, global_mean_pool, global_max_pool
@@ -50,12 +53,16 @@ class InterfaceGNN(nn.Module):
         self._mean_pool = global_mean_pool
         self._max_pool = global_max_pool
         self.dropout = nn.Dropout(dropout)
+        self.heteroscedastic = heteroscedastic
+        self.min_logvar, self.max_logvar = min_logvar, max_logvar
         self.head = nn.Sequential(
             nn.Linear(hidden * 3, hidden),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden, 1),
+            nn.Linear(hidden, 2 if heteroscedastic else 1),
         )
+        if heteroscedastic:
+            nn.init.constant_(self.head[-1].bias[1:], 1.0)
 
     def forward(self, data) -> torch.Tensor:
         x = self.node_proj(data.x)
@@ -72,4 +79,8 @@ class InterfaceGNN(nn.Module):
         is_mut = data.x[:, 40:41]
         mut_pool = self._mean_pool(x * is_mut, batch)
         g = torch.cat([self._mean_pool(x, batch), self._max_pool(x, batch), mut_pool], dim=-1)
-        return self.head(g).squeeze(-1)
+        out = self.head(g)
+        if not self.heteroscedastic:
+            return out.squeeze(-1)
+        mu, logvar = out[:, 0], out[:, 1].clamp(self.min_logvar, self.max_logvar)
+        return mu, logvar

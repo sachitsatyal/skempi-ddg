@@ -59,14 +59,26 @@ class NormalizedConformal:
         return mu - half, mu + half
 
 
-def ensemble_statistics(predictions: np.ndarray):
-    """predictions: (n_models, n_samples) -> (mean, std).
+def ensemble_statistics(predictions: np.ndarray, log_vars: np.ndarray | None = None):
+    """predictions: (n_models, n_samples) -> (mean, sigma).
 
-    std here is epistemic spread only. It is systematically too small for an
-    ensemble of 5 and does not include SKEMPI's own measurement noise (~0.4
-    kcal/mol between papers for the same mutation). Normalized conformal on top
-    of it fixes the scale; say so rather than calling the raw std a confidence
-    interval.
+    Without `log_vars` the spread is EPISTEMIC ONLY: how much the ensemble
+    members disagree. On this task that is roughly an order of magnitude smaller
+    than the actual error, because the error is dominated by measurement noise
+    (~0.4 kcal/mol between papers for the same mutation) and by model
+    misspecification, neither of which seed disagreement can see.
+
+    With `log_vars` from heteroscedastic members, total predictive variance is
+
+        var = mean(var_i)          <- aleatoric, learned per input
+            + var(mu_i)            <- epistemic, ensemble disagreement
+
+    which is the standard deep-ensemble decomposition and is on the right scale.
     """
     p = np.asarray(predictions, float)
-    return p.mean(axis=0), p.std(axis=0, ddof=1 if p.shape[0] > 1 else 0)
+    mean = p.mean(axis=0)
+    epistemic = p.var(axis=0, ddof=1 if p.shape[0] > 1 else 0)
+    if log_vars is None:
+        return mean, np.sqrt(epistemic)
+    aleatoric = np.exp(np.asarray(log_vars, float)).mean(axis=0)
+    return mean, np.sqrt(aleatoric + epistemic)

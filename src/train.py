@@ -24,6 +24,23 @@ from .data.dataset import SequencePairDataset, InterfaceGraphDataset
 from .data.splits import cv_folds, holdout_split, split_report
 
 
+def beta_nll_loss(mu, logvar, y, beta: float = 0.5):
+    """Gaussian NLL, weighted by a detached power of the predicted variance.
+
+    Plain NLL has a well-known failure mode: the cheapest way to reduce loss on
+    a hard sample is to inflate its variance rather than predict it better, so
+    the mean fit degrades exactly where it matters. beta-NLL (Seitzer et al.,
+    2022) scales each term by var^beta with the gradient detached, which
+    restores most of the MSE-like weighting while still learning variance.
+    beta=0 is plain NLL, beta=1 recovers MSE-weighted training.
+    """
+    var = logvar.exp()
+    nll = 0.5 * (logvar + (y - mu) ** 2 / var)
+    if beta > 0:
+        nll = nll * var.detach() ** beta
+    return nll.mean()
+
+
 def set_seed(seed: int) -> None:
     import random
     random.seed(seed)
@@ -33,7 +50,13 @@ def set_seed(seed: int) -> None:
 
 
 def build_model(cfg: dict, name: str, *, in_dim: int):
+    hetero = bool(cfg["model"].get("heteroscedastic", False))
     if name == "baseline":
+        if hetero:
+            from .models.baseline import HeteroscedasticDeltaMLP
+            return HeteroscedasticDeltaMLP(
+                in_dim, cfg["model"]["head_hidden"], cfg["model"]["dropout"]
+            )
         from .models.baseline import DeltaMLP
         return DeltaMLP(in_dim, cfg["model"]["head_hidden"], cfg["model"]["dropout"])
     if name == "esm_lora":
@@ -55,6 +78,7 @@ def build_model(cfg: dict, name: str, *, in_dim: int):
             n_layers=cfg["gnn"]["n_layers"],
             dropout=cfg["model"]["dropout"],
             cutoff=cfg["gnn"]["radius"],
+            heteroscedastic=hetero,
         )
     raise ValueError(f"unknown model: {name}")
 
@@ -78,9 +102,19 @@ def train_one(
         weight_decay=cfg["train"]["weight_decay"],
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["train"]["epochs"])
-    loss_fn = torch.nn.HuberLoss(delta=1.0)   # ddG has real outliers; MSE chases them
+    hetero = bool(cfg["model"].get("heteroscedastic", False))
+    beta = float(cfg["train"].get("nll_beta", 0.5))
+    # Huber for point models: ddG has real outliers and MSE chases them.
+    huber = torch.nn.HuberLoss(delta=1.0)
+    # A few epochs of plain regression first. Starting straight on NLL lets the
+    # variance head absorb error before the mean head has learned anything.
+    warmup = int(cfg["train"].get("nll_warmup_epochs", 3)) if hetero else 0
 
-    best = {"rmse": float("inf"), "state": None, "epoch": -1}
+    # Model selection criterion. For a heteroscedastic model this MUST be the
+    # validation NLL, not RMSE: selecting on RMSE is blind to variance quality,
+    # so the chosen checkpoint can have an excellent mean and an untrained
+    # variance head -- which is exactly what happened the first time this ran.
+    best = {"score": float("inf"), "rmse": float("inf"), "state": None, "epoch": -1}
     bad_epochs = 0
 
     for epoch in range(cfg["train"]["epochs"]):
@@ -89,29 +123,55 @@ def train_one(
         for batch in train_loader:
             batch = _to_device(batch, device)
             opt.zero_grad(set_to_none=True)
-            pred = model(batch)
-            loss = loss_fn(pred, _targets(batch))
+            out = model(batch)
+            target = _targets(batch)
+            if hetero:
+                mu, logvar = out
+                loss = (huber(mu, target) if epoch < warmup
+                        else beta_nll_loss(mu, logvar, target, beta))
+                n_in_batch = len(mu)
+            else:
+                loss = huber(out, target)
+                n_in_batch = len(out)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            total += float(loss) * len(pred)
+            total += float(loss) * n_in_batch
         sched.step()
 
-        y, yhat = predict(model, val_loader, device)
+        y, yhat, logvar = predict(model, val_loader, device)
         m = point_metrics(y, yhat)
-        print(f"{log_prefix}epoch {epoch:3d}  train_loss {total / max(1, len(y)):.4f}  "
-              f"val_rmse {m.rmse:.3f}  val_rho {m.spearman:.3f}")
 
-        if m.rmse < best["rmse"] - 1e-4:
-            best = {"rmse": m.rmse, "state": {k: v.detach().cpu().clone()
-                                              for k, v in model.state_dict().items()},
+        if hetero and logvar is not None:
+            var = np.exp(logvar)
+            val_nll = float(np.mean(0.5 * (logvar + (y - yhat) ** 2 / var)))
+            score = val_nll
+            extra = f"  val_nll {val_nll:.4f}  mean_sigma {float(np.sqrt(var).mean()):.3f}"
+        else:
+            score = m.rmse
+            extra = ""
+
+        print(f"{log_prefix}epoch {epoch:3d}  train_loss {total / max(1, len(y)):.4f}  "
+              f"val_rmse {m.rmse:.3f}  val_rho {m.spearman:.3f}{extra}")
+
+        # Nothing is selectable while the variance head is still frozen out by
+        # the warmup: its NLL would be compared against a different objective.
+        if epoch < warmup:
+            continue
+
+        if score < best["score"] - 1e-4:
+            best = {"score": score, "rmse": m.rmse,
+                    "state": {k: v.detach().cpu().clone()
+                              for k, v in model.state_dict().items()},
                     "epoch": epoch}
             bad_epochs = 0
         else:
             bad_epochs += 1
             if bad_epochs >= cfg["train"]["patience"]:
+                label = "nll" if hetero else "rmse"
                 print(f"{log_prefix}early stop at epoch {epoch} "
-                      f"(best {best['epoch']}, rmse {best['rmse']:.3f})")
+                      f"(best {best['epoch']}, {label} {best['score']:.4f}, "
+                      f"rmse {best['rmse']:.3f})")
                 break
 
     if best["state"] is not None:
@@ -121,13 +181,24 @@ def train_one(
 
 @torch.no_grad()
 def predict(model, loader, device: str):
+    """Returns (y, mu, log_var). log_var is None for point models."""
     model.eval()
-    ys, yhats = [], []
+    ys, mus, logvars = [], [], []
     for batch in loader:
         batch = _to_device(batch, device)
-        yhats.append(model(batch).detach().cpu().numpy())
+        out = model(batch)
+        if isinstance(out, tuple):
+            mu, logvar = out
+            logvars.append(logvar.detach().cpu().numpy())
+        else:
+            mu = out
+        mus.append(mu.detach().cpu().numpy())
         ys.append(_targets(batch).detach().cpu().numpy())
-    return np.concatenate(ys), np.concatenate(yhats)
+    return (
+        np.concatenate(ys),
+        np.concatenate(mus),
+        np.concatenate(logvars) if logvars else None,
+    )
 
 
 def make_loaders(cfg: dict, name: str, records: pd.DataFrame, train_idx, val_idx):
@@ -184,7 +255,9 @@ def main() -> None:
     test.to_parquet(run_dir / "test_records.parquet", index=False)
 
     folds = cv_folds(dev, strategy=cfg["split"]["strategy"], n_folds=cfg["split"]["n_folds"])
+    hetero = bool(cfg["model"].get("heteroscedastic", False))
     oof = np.full((n_ens, len(dev)), np.nan, dtype=np.float32)
+    oof_logvar = np.full((n_ens, len(dev)), np.nan, dtype=np.float32) if hetero else None
 
     for member in range(n_ens):
         set_seed(cfg["seed"] + member)
@@ -193,17 +266,22 @@ def main() -> None:
             model = build_model(cfg, name, in_dim=in_dim).to(args.device)
             prefix = f"[m{member} f{fold}] "
             model, best = train_one(model, tr, va, cfg, args.device, log_prefix=prefix)
-            _, yhat = predict(model, va, args.device)
+            _, yhat, logvar = predict(model, va, args.device)
             oof[member, va_idx] = yhat
+            if oof_logvar is not None and logvar is not None:
+                oof_logvar[member, va_idx] = logvar
             torch.save(model.state_dict(), run_dir / f"{name}_m{member}_f{fold}.pt")
 
-    np.savez(
-        run_dir / "oof.npz",
+    payload = dict(
         predictions=oof,
         y=dev["ddg"].to_numpy(),
         complex_key=dev["complex_key"].to_numpy(),
         mutation_str=dev["mutation_str"].to_numpy(),
+        n_mutations=dev["n_mutations"].to_numpy(),
     )
+    if oof_logvar is not None:
+        payload["log_vars"] = oof_logvar
+    np.savez(run_dir / "oof.npz", **payload)
     mean_oof = np.nanmean(oof, axis=0)
     m = point_metrics(dev["ddg"].to_numpy(), mean_oof)
     (run_dir / "oof_metrics.json").write_text(json.dumps(m.as_dict(), indent=2))

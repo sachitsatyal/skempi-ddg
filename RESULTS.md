@@ -165,16 +165,90 @@ statistically solid (SE ~0.014) but practically modest.
 **The partial correlation is the number to report.** Quoting 0.217 unqualified
 would overstate the result.
 
-## 7. Open items
+## 7. Heteroscedastic NLL head: a negative result
 
-- Gaussian NLL head predicting mean and log-variance, so sigma learns
-  input-dependent noise instead of seed disagreement. Pre-registered success
-  criterion: **partial rho >= 0.25** for the uncertainty story to carry the
-  project; 0.15–0.25 is a modest positive; below 0.15 and the headline becomes
-  the leakage gap and the per-complex analysis.
-- Replace the error-by-uncertainty panel with one normalised by bin spread.
-- Label the reliability figure as pre-calibration and pair it with
-  post-conformal coverage.
+A learned log-variance head was built to fix §6's scale problem, with a
+threshold written down before it ran: **partial rho >= 0.25**.
+
+Two runs, differing only in how checkpoints were selected.
+
+| | baseline (point) | `baseline_nll` | `baseline_nll_v2` |
+|---|---|---|---|
+| selection criterion | val RMSE | val RMSE | **val NLL** |
+| Spearman | **0.433** (0.408–0.456) | 0.426 (0.403–0.450) | 0.389 (0.365–0.414) |
+| RMSE | 1.760 | 1.759 | 1.809 |
+| mean sigma | 0.203 | 1.438 | 1.469 |
+| sigma scale ratio | 8.68 | 1.22 | **1.23** |
+| conformal normalised q | 21.16 | 2.09 | 2.01 |
+| raw rho(sigma, \|err\|) | 0.217 | -0.001 | -0.027 |
+| **partial rho** | **0.120** (0.094–0.148) | 0.013 (-0.017–0.041) | **-0.032** (-0.060–-0.005) |
+| normalised trend | -0.155 | -0.114 | -0.270 |
+
+### What worked
+
+The scale problem is solved. Mean sigma moved from 8.7x too small to within
+25% of RMSE, and the conformal normalised quantile fell from 21.16 to about
+2.0. beta-NLL preserved the mean fit in the first run (Spearman 0.426 vs
+0.433, overlapping CIs).
+
+### What did not
+
+The first run was not a fair test: checkpoints were selected on validation
+RMSE, a criterion blind to variance quality, and the chosen epoch had two
+epochs of NLL training behind it. That is itself the finding worth recording —
+**selecting a probabilistic model on a point metric makes any subsequent
+uncertainty number meaningless.**
+
+Selecting on validation NLL (`baseline_nll_v2`) fixed the method and did not
+change the outcome. Best epoch was 5, the first epoch after warmup; validation
+NLL then failed to improve for fifteen consecutive epochs. The variance head is
+not undertrained, it is being fitted to a signal that is not present.
+
+Three independent confirmations:
+
+- sigma is nearly constant: 5th–95th percentile 1.12 to 1.72, a 1.5x range,
+  against the ensemble sigma's 16x
+- partial rho is **-0.032** with CI excluding zero: slightly backwards, not
+  merely absent
+- sigma correlates with nothing measurable — |prediction| 0.032, mutation count
+  -0.036, |error| -0.027
+
+And it cost accuracy: Spearman fell from 0.433 to 0.389.
+
+### Single- vs multi-point (available from these runs)
+
+| | n | Spearman | RMSE |
+|---|---|---|---|
+| single-point | 3,801 | 0.374 | 1.505 |
+| multi-point | 1,332 | 0.406 | 2.479 |
+
+Multi-point mutations rank better but predict worse, the same range-restriction
+effect as §6: they span a wider ddG range, which makes ranking easier and exact
+prediction harder. Published SKEMPI numbers are usually single-point only, so
+that is the comparable row.
+
+### Conclusion
+
+Against the pre-registered criteria this lands in the third branch: below 0.15.
+A learned heteroscedastic variance is **not** recoverable from a pooled
+sequence-delta embedding on this task. One substitution averaged into a 1,280-d
+vector over hundreds of residues leaves nothing for a variance head to key on.
+
+The point model with ensemble sigma and conformal rescaling remains the
+configuration: weak but significantly positive error-awareness (partial rho
+0.120), correct marginal coverage after calibration, and the better mean.
+
+The uncertainty question is re-opened for the interface GNN, where the mutated
+residue is an explicit node feature with its structural neighbourhood rather
+than an average. The same 0.25 threshold applies there.
+
+## 8. Open items
+
+- ~~Gaussian NLL head~~ — done, negative on this representation (section 7).
+  Re-test on the GNN against the same 0.25 threshold.
+- ~~Normalised error-by-uncertainty panel~~ — done, now three panels showing
+  RMSE against target spread, the normalised ratio, and raw vs partial rho.
+- ~~Label the reliability figure as pre-calibration~~ — done.
 - `predict.py`: the holdout has never been scored. Deliberate — it stays sealed
   until model selection is done.
 - Interface GNN, then ESM-2 + LoRA.

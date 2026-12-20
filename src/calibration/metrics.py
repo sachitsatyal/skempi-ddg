@@ -96,10 +96,13 @@ def expected_calibration_error(y, mu, sigma, n_bins: int = 10) -> float:
 
 
 def error_by_uncertainty(y, mu, sigma, n_bins: int = 5) -> list[dict]:
-    """The headline plot: RMSE and Spearman inside each uncertainty quintile.
+    """RMSE inside each uncertainty quantile, WITH the target spread beside it.
 
-    If the model knows when it is wrong, RMSE rises and Spearman falls
-    monotonically from the most confident bin to the least.
+    Raw RMSE rising with sigma is not evidence that the model knows when it is
+    wrong. High-sigma samples tend to be the large-|ddG| cases, and large
+    targets produce large absolute errors whatever the model does. `std_y` and
+    `rmse_over_std` expose that confound: only if the normalised ratio rises
+    does the model genuinely degrade where it is less certain.
     """
     y, mu, sigma = (np.asarray(v, float) for v in (y, mu, sigma))
     order = np.argsort(sigma)
@@ -107,15 +110,82 @@ def error_by_uncertainty(y, mu, sigma, n_bins: int = 5) -> list[dict]:
     for b, idx in enumerate(np.array_split(order, n_bins)):
         if len(idx) < 3:
             continue
+        rmse = float(np.sqrt(np.mean((mu[idx] - y[idx]) ** 2)))
+        std_y = float(y[idx].std())
         rho = stats.spearmanr(y[idx], mu[idx]).statistic if np.ptp(y[idx]) > 0 else np.nan
         out.append({
             "bin": b,
             "n": int(len(idx)),
             "mean_sigma": float(sigma[idx].mean()),
-            "rmse": float(np.sqrt(np.mean((mu[idx] - y[idx]) ** 2))),
+            "rmse": rmse,
+            "std_y": std_y,
+            "rmse_over_std": float(rmse / std_y) if std_y > 0 else None,
             "spearman": float(rho) if np.isfinite(rho) else None,
         })
     return out
+
+
+def _rank_residual(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Residual of a after removing the linear effect of b (both already ranks)."""
+    design = np.column_stack([np.ones_like(b), b])
+    beta, *_ = np.linalg.lstsq(design, a, rcond=None)
+    return a - design @ beta
+
+
+def partial_spearman(x, y, control) -> float:
+    """Spearman between x and y with the influence of `control` removed.
+
+    Used for the claim this project rests on: sigma correlating with |error|
+    only counts as error-awareness once predicted magnitude is accounted for,
+    because sigma also grows with |prediction| for purely mechanical reasons.
+    """
+    rx, ry, rc = (stats.rankdata(np.asarray(v, float)) for v in (x, y, control))
+    return float(stats.spearmanr(_rank_residual(rx, rc), _rank_residual(ry, rc)).statistic)
+
+
+def uncertainty_report(y, mu, sigma, *, n_bins: int = 5, n_boot: int = 1000,
+                       seed: int = 0) -> dict:
+    """Everything needed to judge an uncertainty estimate, honestly.
+
+    `partial_rho` is the headline: Spearman(sigma, |error|) controlling for
+    |prediction|. `raw_rho` is reported beside it so the gap is visible rather
+    than hidden.
+    """
+    y, mu, sigma = (np.asarray(v, float) for v in (y, mu, sigma))
+    err = np.abs(mu - y)
+    raw = float(stats.spearmanr(sigma, err).statistic)
+    partial = partial_spearman(sigma, err, np.abs(mu))
+
+    rng = np.random.default_rng(seed)
+    boots = []
+    for _ in range(n_boot):
+        i = rng.integers(0, len(y), len(y))
+        if np.ptp(sigma[i]) == 0:
+            continue
+        boots.append(partial_spearman(sigma[i], err[i], np.abs(mu[i])))
+    boots = np.asarray(boots, float)
+    boots = boots[np.isfinite(boots)]
+
+    bins = error_by_uncertainty(y, mu, sigma, n_bins)
+    ratios = [b["rmse_over_std"] for b in bins if b["rmse_over_std"] is not None]
+
+    return {
+        "raw_rho": raw,
+        "partial_rho": partial,
+        "partial_rho_ci95": [float(np.percentile(boots, 2.5)),
+                             float(np.percentile(boots, 97.5))] if len(boots) else None,
+        # Undefined when there is no raw association to decompose: dividing by
+        # a near-zero raw rho yields a meaningless (often >1) "share".
+        "confound_share": float(1.0 - partial / raw) if abs(raw) > 0.05 else None,
+        "mean_sigma": float(sigma.mean()),
+        "rmse": float(np.sqrt(np.mean((mu - y) ** 2))),
+        "sigma_scale_ratio": float(np.sqrt(np.mean((mu - y) ** 2)) / sigma.mean())
+        if sigma.mean() > 0 else None,
+        "bins": bins,
+        "normalised_trend": (
+            float(ratios[-1] - ratios[0]) if len(ratios) >= 2 else None
+        ),
+    }
 
 
 def bootstrap_ci(y, yhat, statistic="spearman", n_boot: int = 1000, seed: int = 0):
