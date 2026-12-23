@@ -347,3 +347,37 @@ def test_vote_counts_records_not_tokens():
     iface = make_iface()
     _chosen, vote = choose_numbering(iface, ["EA104G,HA107Y"])
     assert vote["pdb"] == 1
+
+
+# --- the graph path must resolve exactly as the embedding path does --------
+
+def test_node_indices_fall_back_to_the_other_mutation_column():
+    """Regression: the graph dataset used only the cleaned column, so 48.7% of
+    records resolved under neither and reached the model with no mutation
+    marked. Both columns must be offered, as in src/data/embed.py."""
+    from src.data.structure import mutation_node_indices_best
+
+    iface = make_iface(interface=((("A", "104"), 3), (("B", "2"), 1)))
+    # First candidate is wrong for this structure; the second is the right one.
+    idx, used, numbering = mutation_node_indices_best(
+        iface, ["WA104A", "EA104A"], "pdb"
+    )
+    assert used == "EA104A"
+    assert numbering == "pdb"
+    assert idx == [0]
+
+
+def test_node_indices_best_still_marks_off_interface_as_minus_one():
+    from src.data.structure import mutation_node_indices_best
+
+    iface = make_iface(interface=((("A", "104"), 3),))
+    idx, _used, _nb = mutation_node_indices_best(iface, ["NA112G", ""], "pdb")
+    assert idx == [-1]
+
+
+def test_node_indices_best_raises_when_no_candidate_resolves():
+    from src.data.structure import mutation_node_indices_best
+
+    iface = make_iface()
+    with pytest.raises(ValueError):
+        mutation_node_indices_best(iface, ["WA104A", "YA104A"], "pdb")

@@ -137,18 +137,30 @@ def main() -> None:
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     oof = np.load(args.run / "oof.npz", allow_pickle=True)
-    y_oof = oof["y"].astype(float)
-    log_vars = oof["log_vars"] if "log_vars" in oof.files else None
-    mu_oof, sigma_oof = ensemble_statistics(oof["predictions"], log_vars)
+    preds = oof["predictions"]                       # (n_members, n_records)
+    if "covered" in oof.files:
+        covered = oof["covered"].astype(bool)
+    else:
+        # Runs predating the coverage mask: a record is covered if any member
+        # produced a prediction for it.
+        covered = ~np.all(np.isnan(preds), axis=0)
+    if not covered.all():
+        print(f"[warn] evaluating the {covered.sum()}/{len(covered)} records with "
+              f"out-of-fold predictions")
+
+    y_oof = oof["y"].astype(float)[covered]
+    log_vars = oof["log_vars"][:, covered] if "log_vars" in oof.files else None
+    mu_oof, sigma_oof = ensemble_statistics(preds[:, covered], log_vars)
 
     report: dict = {
         "heteroscedastic": log_vars is not None,
         "oof": point_metrics(y_oof, mu_oof).as_dict(),
-        "oof_per_complex": per_complex_spearman(y_oof, mu_oof, oof["complex_key"]),
+        "oof_per_complex": per_complex_spearman(y_oof, mu_oof,
+                                                oof["complex_key"][covered]),
         "oof_uncertainty": uncertainty_report(y_oof, mu_oof, sigma_oof),
     }
     if "n_mutations" in oof.files:
-        nm = oof["n_mutations"].astype(int)
+        nm = oof["n_mutations"].astype(int)[covered]
         for label, mask in (("single_point", nm == 1), ("multi_point", nm > 1)):
             if mask.sum() > 20:
                 report[f"oof_{label}"] = point_metrics(y_oof[mask], mu_oof[mask]).as_dict()

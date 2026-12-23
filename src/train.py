@@ -49,7 +49,7 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def build_model(cfg: dict, name: str, *, in_dim: int):
+def build_model(cfg: dict, name: str, *, in_dim: int, global_dim: int = 0):
     hetero = bool(cfg["model"].get("heteroscedastic", False))
     if name == "baseline":
         if hetero:
@@ -79,6 +79,10 @@ def build_model(cfg: dict, name: str, *, in_dim: int):
             dropout=cfg["model"]["dropout"],
             cutoff=cfg["gnn"]["radius"],
             heteroscedastic=hetero,
+            embed_proj_dim=cfg["gnn"].get("embed_proj_dim"),
+            embed_dropout=cfg["gnn"].get("embed_dropout", 0.3),
+            global_dim=global_dim,
+            global_proj_dim=cfg["gnn"].get("global_proj_dim", 128),
         )
     raise ValueError(f"unknown model: {name}")
 
@@ -136,7 +140,7 @@ def train_one(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            total += float(loss) * n_in_batch
+            total += float(loss.detach()) * n_in_batch
         sched.step()
 
         y, yhat, logvar = predict(model, val_loader, device)
@@ -201,31 +205,74 @@ def predict(model, loader, device: str):
     )
 
 
-def make_loaders(cfg: dict, name: str, records: pd.DataFrame, train_idx, val_idx):
-    bs = cfg["train"]["batch_size"]
+def build_dataset(cfg: dict, name: str, records: pd.DataFrame):
+    """Build the dataset ONCE for a run. Returns (dataset, in_dim, kind).
+
+    Previously a fresh dataset was constructed per ensemble member per fold,
+    which re-parsed all 341 PDB structures 25 times and reloaded the embedding
+    cache with them. Interfaces are expensive and identical across folds, so
+    the dataset is built once here and folds are taken as Subsets.
+    """
     if name in ("baseline", "esm_lora"):
         cache = Path(cfg["data"].get("embedding_cache",
                                      "data/processed/esm_embeddings.pt"))
         ds = SequencePairDataset(records, cache)
-        in_dim = ds.dim
-        collate = None
-        from torch.utils.data import Subset
-        tr = DataLoader(Subset(ds, train_idx), batch_size=bs, shuffle=True)
-        va = DataLoader(Subset(ds, val_idx), batch_size=bs * 2, shuffle=False)
-    else:
-        from torch_geometric.loader import DataLoader as GeoLoader
-        ds = InterfaceGraphDataset(
-            records,
-            Path(cfg["data"]["pdb_dir"]),
-            node_embeddings=cfg["data"].get("node_embedding_cache"),
-            cutoff=cfg["gnn"]["interface_cutoff"],
-            knn=cfg["gnn"]["knn"],
-            radius=cfg["gnn"]["radius"],
+        return ds, ds.dim, "tensor", 0
+
+    node_cache = cfg["gnn"].get("node_embedding_cache") if cfg["gnn"].get(
+        "use_node_embeddings", True) else None
+    delta_cache = (cfg["data"].get("embedding_cache",
+                                   "data/processed/esm_embeddings.pt")
+                   if cfg["gnn"].get("use_delta_embedding", True) else None)
+    ds = InterfaceGraphDataset(
+        records,
+        Path(cfg["data"]["pdb_dir"]),
+        node_embeddings=Path(node_cache) if node_cache else None,
+        cutoff=cfg["gnn"]["interface_cutoff"],
+        knn=cfg["gnn"]["knn"],
+        radius=cfg["gnn"]["radius"],
+        delta_embeddings=Path(delta_cache) if delta_cache else None,
+    )
+    sample = ds[0]
+    in_dim = int(sample.x.shape[-1])
+    global_dim = int(sample.graph_delta.shape[-1]) if hasattr(sample, "graph_delta") else 0
+    return ds, in_dim, "graph", global_dim
+
+
+def prewarm(ds, kind: str) -> None:
+    """Touch every record once so interfaces and graphs are cached up front.
+
+    Doing this before training means the per-fold loaders are cheap, and any
+    structure that cannot be processed surfaces now rather than mid-epoch.
+    """
+    if kind != "graph":
+        return
+    from tqdm import tqdm
+    failures = 0
+    for i in tqdm(range(len(ds)), desc="building interface graphs"):
+        try:
+            ds[i]
+        except Exception:  # noqa: BLE001 - counted and reported below
+            failures += 1
+    print(ds.report())
+    if failures:
+        print(f"[warn] {failures} records could not be built into graphs")
+
+
+def make_loaders(kind: str, ds, batch_size: int, train_idx, val_idx):
+    from torch.utils.data import Subset
+
+    tr_set, va_set = Subset(ds, list(train_idx)), Subset(ds, list(val_idx))
+    if kind == "tensor":
+        return (
+            DataLoader(tr_set, batch_size=batch_size, shuffle=True),
+            DataLoader(va_set, batch_size=batch_size * 2, shuffle=False),
         )
-        in_dim = ds[0].x.shape[-1]
-        tr = GeoLoader([ds[i] for i in train_idx], batch_size=bs, shuffle=True)
-        va = GeoLoader([ds[i] for i in val_idx], batch_size=bs * 2, shuffle=False)
-    return tr, va, in_dim
+    from torch_geometric.loader import DataLoader as GeoLoader
+    return (
+        GeoLoader(tr_set, batch_size=batch_size, shuffle=True),
+        GeoLoader(va_set, batch_size=batch_size * 2, shuffle=False),
+    )
 
 
 def main() -> None:
@@ -233,6 +280,9 @@ def main() -> None:
     ap.add_argument("--config", type=Path, default=Path("config/base.yaml"))
     ap.add_argument("--model", default=None, choices=["baseline", "esm_lora", "gnn"])
     ap.add_argument("--ensemble", type=int, default=None)
+    ap.add_argument("--max-folds", type=int, default=None,
+                    help="Train on only the first N folds. For sanity-checking a "
+                         "config quickly; out-of-fold coverage will be partial.")
     ap.add_argument("--run-name", default=None)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -254,7 +304,15 @@ def main() -> None:
     dev = dev.reset_index(drop=True)
     test.to_parquet(run_dir / "test_records.parquet", index=False)
 
+    dataset, in_dim, kind, global_dim = build_dataset(cfg, name, dev)
+    prewarm(dataset, kind)
+    print(f"[data] {len(dataset)} records, node dim {in_dim}, "
+          f"graph-level dim {global_dim}\n")
+
     folds = cv_folds(dev, strategy=cfg["split"]["strategy"], n_folds=cfg["split"]["n_folds"])
+    if args.max_folds:
+        folds = folds[: args.max_folds]
+        print(f"[debug] limited to {len(folds)} fold(s); OOF coverage is partial\n")
     hetero = bool(cfg["model"].get("heteroscedastic", False))
     oof = np.full((n_ens, len(dev)), np.nan, dtype=np.float32)
     oof_logvar = np.full((n_ens, len(dev)), np.nan, dtype=np.float32) if hetero else None
@@ -262,8 +320,14 @@ def main() -> None:
     for member in range(n_ens):
         set_seed(cfg["seed"] + member)
         for fold, (tr_idx, va_idx) in enumerate(folds):
-            tr, va, in_dim = make_loaders(cfg, name, dev, tr_idx, va_idx)
-            model = build_model(cfg, name, in_dim=in_dim).to(args.device)
+            tr, va = make_loaders(kind, dataset, cfg["train"]["batch_size"],
+                                  tr_idx, va_idx)
+            model = build_model(cfg, name, in_dim=in_dim,
+                                global_dim=global_dim).to(args.device)
+            if member == 0 and fold == 0:
+                n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                print(f"[model] {n_params:,} trainable parameters for "
+                      f"{len(folds[0][0]):,} training records\n")
             prefix = f"[m{member} f{fold}] "
             model, best = train_one(model, tr, va, cfg, args.device, log_prefix=prefix)
             _, yhat, logvar = predict(model, va, args.device)
@@ -272,18 +336,23 @@ def main() -> None:
                 oof_logvar[member, va_idx] = logvar
             torch.save(model.state_dict(), run_dir / f"{name}_m{member}_f{fold}.pt")
 
+    covered = ~np.all(np.isnan(oof), axis=0)
     payload = dict(
         predictions=oof,
         y=dev["ddg"].to_numpy(),
         complex_key=dev["complex_key"].to_numpy(),
         mutation_str=dev["mutation_str"].to_numpy(),
         n_mutations=dev["n_mutations"].to_numpy(),
+        covered=covered,
     )
     if oof_logvar is not None:
         payload["log_vars"] = oof_logvar
     np.savez(run_dir / "oof.npz", **payload)
-    mean_oof = np.nanmean(oof, axis=0)
-    m = point_metrics(dev["ddg"].to_numpy(), mean_oof)
+    if not covered.all():
+        print(f"[warn] out-of-fold predictions cover {covered.sum()}/{len(covered)} "
+              f"records; metrics below are on the covered subset only")
+    mean_oof = np.nanmean(oof[:, covered], axis=0)
+    m = point_metrics(dev["ddg"].to_numpy()[covered], mean_oof)
     (run_dir / "oof_metrics.json").write_text(json.dumps(m.as_dict(), indent=2))
     print(f"\n[oof] {json.dumps(m.as_dict(), indent=2)}")
     print(f"[ok] run written to {run_dir}")

@@ -242,7 +242,106 @@ The uncertainty question is re-opened for the interface GNN, where the mutated
 residue is an explicit node feature with its structural neighbourhood rather
 than an average. The same 0.25 threshold applies there.
 
-## 8. Open items
+## 8. Interface GNN
+
+```
+python -m src.train --config config/gnn.yaml --model gnn --run-name gnn
+python -m src.evaluate --run runs/gnn --config config/base.yaml
+```
+
+GINE over interface residues with RBF distance edges, per-residue ESM-2 node
+features squeezed to 64 dims, and the pooled sequence delta fed in at the
+readout so the model must improve on the sequence baseline rather than compete
+with it. 432,661 parameters against 4,106 training records per fold.
+
+| | baseline | **GNN** | delta |
+|---|---|---|---|
+| Spearman | 0.433 (0.408–0.456) | **0.541 (0.520–0.560)** | +0.108 |
+| Pearson | 0.526 | 0.570 | +0.044 |
+| RMSE | 1.760 | **1.691** | -0.069 |
+| R² | 0.260 | **0.318** | +0.058 |
+| **per-complex mean rho** | 0.260 | **0.409** | **+0.149** |
+| per-complex median rho | 0.285 | 0.446 | +0.161 |
+
+Confidence intervals do not overlap. The within-complex gain is the more
+meaningful one: ranking mutations inside a single interface is what the task is
+actually for, and it improved 57% in relative terms, against 25% for the global
+figure. Structure helps most exactly where it should.
+
+| | n | Spearman | RMSE |
+|---|---|---|---|
+| single-point | 3,801 | 0.511 | 1.431 |
+| multi-point | 1,332 | 0.582 | 2.273 |
+
+Single-point 0.511 is the number comparable with published SKEMPI figures,
+which are usually single-point only.
+
+### Same-fold check
+
+Fold 0 alone, one ensemble member, identical held-out records:
+
+| | Spearman | RMSE | R² |
+|---|---|---|---|
+| baseline | 0.502 | 2.150 | 0.229 |
+| GNN | 0.598 | 2.082 | 0.277 |
+
+Fold 0 is easier than average (the baseline scores 0.502 there against its
+0.433 five-fold mean), which is why single-fold numbers are not quoted as
+results anywhere in this file.
+
+### Three bugs on the way here
+
+The GNN produced R^2 of **-0.004** on its first run — worse than predicting the
+mean. In order of discovery:
+
+1. **Half the graph dataset had no mutation labelled.** `embed.py` resolved
+   mutations through both SKEMPI mutation columns; `dataset.py` used only the
+   cleaned column. 2,499 of 5,133 records (48.7%) silently failed to resolve
+   and reached the model with nothing marked as mutated. Both paths now call
+   one shared function, `mutation_node_indices_best`. Unresolved went to 0 and
+   off-interface records fell from 2,763 to 595 — correctly resolved mutations
+   mostly *are* at the interface.
+2. **No input normalisation.** Node features mix 0/1 one-hots with raw ESM-2
+   embeddings; without a LayerNorm first, the projection is dominated by the
+   embedding block and the model does not train. The baseline MLP always had
+   one.
+3. **The mutation signal was divided by graph size.** `mut_pool` used
+   `global_mean_pool(x * is_mut)`, dividing the mutated-node sum by *total*
+   node count, so one substitution in a 100-node interface arrived attenuated
+   100x, by an amount that varied with interface size.
+
+After those, the model trained but overfit within one epoch at ~1M parameters.
+Halving depth and width, squeezing the per-residue embeddings to 64 dims with
+0.4 dropout, and raising weight decay fixed it.
+
+### Uncertainty: the threshold fails again
+
+| | baseline | GNN |
+|---|---|---|
+| raw rho(sigma, \|err\|) | 0.217 | 0.309 |
+| **partial rho** | **0.120** (0.094–0.148) | **0.125** (0.098–0.151) |
+| confound share | 0.447 | 0.597 |
+| sigma scale ratio | 8.68 | 5.04 |
+| normalised trend | -0.155 | -0.193 |
+
+Partial rho is 0.125 against the baseline's 0.120 — indistinguishable. Making
+the mutated residue an explicit node with its structural neighbourhood, rather
+than one substitution averaged over hundreds of residues, did **not** improve
+error-awareness.
+
+This is a cleaner negative than section 7's, because this model demonstrably
+works. The pre-registered criterion (partial rho >= 0.25) fails on both
+representations, and the raw figure is now 60% confound rather than 45%.
+
+### Known conservatism
+
+Checkpoints are selected on validation RMSE while the headline metric is
+Spearman. On fold 0 the baseline's rho peaked at 0.534 on epoch 5 but selection
+took epoch 0 at rho 0.502, costing it about 0.03. Both models use the same
+rule, chosen before any of these results existed, and it was left alone rather
+than switched once it became clear which model it favoured.
+
+## 9. Open items
 
 - ~~Gaussian NLL head~~ — done, negative on this representation (section 7).
   Re-test on the GNN against the same 0.25 threshold.
@@ -251,7 +350,10 @@ than an average. The same 0.25 threshold applies there.
 - ~~Label the reliability figure as pre-calibration~~ — done.
 - `predict.py`: the holdout has never been scored. Deliberate — it stays sealed
   until model selection is done.
-- Interface GNN, then ESM-2 + LoRA.
+- ~~Interface GNN~~ — done, section 8: 0.541 global, 0.409 per-complex.
+- Ablations: structure-only (no ESM features anywhere), 10 A interface shell,
+  heteroscedastic GNN.
+- ESM-2 + LoRA.
 - Sensitivity check: drop the 11 ambiguous complexes and confirm metrics hold.
 
 ## Limitations

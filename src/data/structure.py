@@ -332,6 +332,24 @@ def parse_mutations_best(
     raise ValueError(str(last) if last else "no candidate mutation strings given")
 
 
+def mutation_node_indices_best(
+    iface: Interface, candidates: list[str], numbering: str
+) -> tuple[list[int], str, str]:
+    """Node positions for a record, trying both SKEMPI mutation columns.
+
+    The graph path must resolve mutations exactly as the embedding path does.
+    When it used the cleaned column alone, 48.7% of records failed to resolve
+    and silently reached the model with no mutation marked -- the GNN was being
+    shown an interface without being told what changed in it.
+
+    Returns (node indices, mutation string used, numbering used). -1 marks a
+    mutation that resolved in the chain but lies outside the interface shell.
+    """
+    targets, used, nb = parse_mutations_best(iface, candidates, numbering)
+    node_of = iface.node_of()
+    return [node_of.get((chain, idx), -1) for chain, idx, _w, _m, _n in targets], used, nb
+
+
 def mutation_node_indices(
     iface: Interface, mutation_str: str, numbering: str = "pdb"
 ) -> list[int]:

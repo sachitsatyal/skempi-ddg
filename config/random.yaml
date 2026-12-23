@@ -32,6 +32,10 @@ model:
 
 gnn:
   interface_cutoff: 8.0
+  # Per-residue ESM-2 features for graph nodes, written by src.data.embed
+  # --nodes into the same cache as the pooled embeddings.
+  node_embedding_cache: data/processed/esm_embeddings.pt
+  use_node_embeddings: true
   knn: 16
   radius: 12.0
   n_layers: 3

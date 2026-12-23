@@ -1,0 +1,85 @@
+# Interface GNN over interface residues, regularised.
+#
+#     python -m src.train --config config/gnn.yaml --model gnn --run-name gnn
+#
+# The first attempt had ~1M parameters against 4.1k training graphs and overfit
+# so fast that epoch 0 was always the best checkpoint: val RMSE climbed 2.41 ->
+# 3.92 while train loss fell. This config squeezes the per-residue embeddings,
+# halves depth and width, and raises dropout and weight decay.
+#
+# It also feeds the pooled sequence delta in at the readout, so the question
+# the run answers is "does interface structure add anything on top of the
+# sequence baseline's 0.433?" rather than "can structure alone beat it?".
+
+seed: 0
+
+data:
+  skempi_csv: data/raw/skempi_v2.csv
+  pdb_dir: data/raw/pdbs
+  processed: data/processed/records.parquet
+  # Drop records with no usable affinity on either side, or |ddG| beyond this.
+  max_abs_ddg: 10.0
+  # SKEMPI reports some entries at non-standard temperature; default if missing.
+  default_temp_k: 298.15
+
+split:
+  strategy: group_pdb      # group_pdb | group_cluster | random (random = leakage, baseline only)
+  n_folds: 5
+  test_fraction: 0.15
+  # Holdout is carved out first, at complex level, and never touched until the end.
+
+model:
+  name: gnn
+  # Predict log-variance alongside the mean, so sigma reflects how hard an
+  # input is rather than how much the ensemble seeds disagree. See
+  # config/baseline_nll.yaml.
+  heteroscedastic: false          # baseline | esm_lora | gnn
+  esm_checkpoint: facebook/esm2_t33_650M_UR50D
+  # Drop to esm2_t30_150M_UR50D if the workstation has <24GB VRAM.
+  embed_layer: 33
+  head_hidden: 512
+  dropout: 0.35
+
+gnn:
+  interface_cutoff: 8.0   # angstroms, heavy-atom min distance across chains
+  # Per-residue ESM-2 features for graph nodes, written by src.data.embed
+  # --nodes into the same cache as the pooled embeddings.
+  node_embedding_cache: data/processed/esm_embeddings.pt
+  use_node_embeddings: true
+  # 1280 raw embedding dims per node overfit ~4k training graphs inside one
+  # epoch. Squeeze them to this width, with heavy dropout, before the graph
+  # sees them. The 42 structural dims are passed through untouched.
+  embed_proj_dim: 64
+  embed_dropout: 0.4
+  # Pooled mutant-minus-wild-type embedding as a graph-level feature, so the
+  # GNN has to improve on the sequence baseline rather than compete with it.
+  use_delta_embedding: true
+  global_proj_dim: 128
+  knn: 16
+  radius: 12.0
+  n_layers: 2
+  hidden: 128
+
+train:
+  epochs: 60
+  batch_size: 64
+  lr: 2.0e-4
+  weight_decay: 0.05
+  patience: 12
+  ensemble_size: 5
+  # beta-NLL weighting: 0 = plain Gaussian NLL, 1 = MSE-like. 0.5 keeps the
+  # mean fit intact while still learning variance.
+  nll_beta: 0.5
+  # Epochs of plain Huber before switching to NLL, so the variance head does
+  # not absorb error the mean head has not yet learned to remove.
+  nll_warmup_epochs: 3
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["query", "key", "value"]
+
+calibration:
+  alpha: 0.10             # 90% intervals
+  n_bins: 10

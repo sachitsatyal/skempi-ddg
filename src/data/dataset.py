@@ -18,7 +18,7 @@ from .structure import (
     choose_numbering,
     extract_interface,
     mutate_sequence,
-    mutation_node_indices,
+    mutation_node_indices_best,
     to_graph,
 )
 
@@ -94,6 +94,7 @@ class InterfaceGraphDataset(Dataset):
         knn: int = 16,
         radius: float = 12.0,
         strict: bool = False,
+        delta_embeddings: Path | None = None,
     ):
         self.records = records.reset_index(drop=True)
         self.pdb_dir = Path(pdb_dir)
@@ -105,11 +106,25 @@ class InterfaceGraphDataset(Dataset):
             if node_embeddings
             else None
         )
+        # Pooled mutant-minus-wild-type embedding, as a graph-level feature.
+        # Node features are wild-type only, so without this the GNN competes
+        # with the sequence baseline while being denied the baseline's main
+        # signal. With it, structure has to add value on top of sequence --
+        # which is the question actually worth answering.
+        self.delta_emb = None
+        if delta_embeddings is not None:
+            same = (node_embeddings is not None
+                    and Path(delta_embeddings) == Path(node_embeddings))
+            self.delta_emb = (self.node_emb if same
+                              else torch.load(delta_embeddings,
+                                              map_location="cpu")["embeddings"])
+        self.missing_delta = 0
         # Mutations that resolved but lie outside the interface shell, and
         # mutations that could not be resolved at all. Both are reported rather
         # than silently dropped -- see report().
         self.off_interface: list[tuple[str, str]] = []
         self.unresolved: list[tuple[str, str, str]] = []
+        self.fallback_column = 0
 
     def _interface(self, r):
         """Interface, graph, and the numbering scheme chosen for this complex.
@@ -143,8 +158,13 @@ class InterfaceGraphDataset(Dataset):
         r = self.records.iloc[i]
         iface, graph, numbering = self._interface(r)
 
+        candidates = [r.mutation_str, str(getattr(r, "mutation_pdb", "") or "")]
         try:
-            node_idx = mutation_node_indices(iface, r.mutation_str, numbering)
+            node_idx, used, _nb = mutation_node_indices_best(
+                iface, candidates, numbering
+            )
+            if used != r.mutation_str:
+                self.fallback_column += 1
         except ValueError as exc:
             self.unresolved.append((r.complex_key, r.mutation_str, str(exc)))
             if self.strict:
@@ -183,17 +203,35 @@ class InterfaceGraphDataset(Dataset):
 
         out = graph.clone()
         out.x = torch.cat(feats, dim=-1)
+
+        if self.delta_emb is not None:
+            wt = self.delta_emb.get(f"{r.complex_key}|wt")
+            mut = self.delta_emb.get(f"{r.complex_key}|{r.mutation_str}")
+            if wt is None or mut is None:
+                self.missing_delta += 1
+                dim = wt.shape[-1] if wt is not None else (
+                    mut.shape[-1] if mut is not None else 0)
+                delta = torch.zeros(dim)
+            else:
+                delta = (mut - wt).float()
+            out.graph_delta = delta.unsqueeze(0)      # (1, D); collates to (B, D)
         out.y = torch.tensor([float(r.ddg)], dtype=torch.float32)
-        out.record_id = i
+        out.record_id = torch.tensor([i], dtype=torch.long)
         return out
 
 
     def report(self) -> str:
         """Call after one pass over the dataset to see what the graph missed."""
+        n = max(1, len(self.records))
         return (
-            f"interface graphs: {len(self._cache)} complexes cached; "
-            f"{len(self.off_interface)} records with all mutations outside the "
-            f"interface shell; {len(self.unresolved)} unresolved"
+            f"interface graphs: {len(self._cache)} complexes cached\n"
+            f"  mutations outside the interface shell : {len(self.off_interface)} "
+            f"({100.0 * len(self.off_interface) / n:.1f}%) -- no mutation mark in the graph\n"
+            f"  resolved via the other mutation column: {self.fallback_column}\n"
+            f"  unresolved                            : {len(self.unresolved)} "
+            f"({100.0 * len(self.unresolved) / n:.1f}%)"
+            + (f"\n  records missing a delta embedding     : {self.missing_delta}"
+               if self.delta_emb is not None else "")
         )
 
 
