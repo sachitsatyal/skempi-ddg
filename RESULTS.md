@@ -341,7 +341,76 @@ took epoch 0 at rho 0.502, costing it about 0.03. Both models use the same
 rule, chosen before any of these results existed, and it was left alone rather
 than switched once it became clear which model it favoured.
 
-## 9. Open items
+## 9. Ablations: what each feature source contributes
+
+Four models, identical splits, identical training procedure. Node features are
+`[wt one-hot | mut one-hot | is_mutated | side | per-residue ESM-2]`; the
+graph-level delta is the pooled mutant-minus-wild-type embedding.
+
+| run | message passing | ESM-2 | global rho (95% CI) | per-complex rho (95% CI) | RMSE | R² | single-pt rho |
+|---|---|---|---|---|---|---|---|
+| `gnn_nomp` | no | no | 0.406 (0.381–0.430) | 0.254 (0.204–0.305) | 1.869 | 0.166 | 0.383 |
+| `baseline` | — | pooled delta only | 0.433 (0.408–0.456) | 0.260 (0.203–0.320) | 1.760 | 0.260 | — |
+| `gnn_structonly` | yes | no | 0.451 (0.427–0.472) | 0.351 (0.296–0.408) | 1.851 | 0.182 | 0.435 |
+| **`gnn`** | yes | nodes + delta | **0.541 (0.520–0.560)** | **0.409 (0.360–0.461)** | **1.691** | **0.318** | **0.511** |
+
+`gnn_nomp` keeps every feature of `gnn_structonly` and sets `n_layers: 0`, so
+it has residue identity and interface membership but no graph propagation. It
+exists because ddG is substantially predictable from substitution type alone --
+mutating anything to glycine or proline usually hurts -- and without this
+control, "structure helps" could just be chemistry.
+
+### Paired comparisons
+
+Marginal confidence intervals are the wrong instrument here: all four models are
+evaluated on the SAME complexes, so the comparison is paired. Resampling is at
+the complex level, since mutations within one interface are not independent.
+
+| comparison | global delta (95% CI) | per-complex delta (95% CI) | A better on | sign test |
+|---|---|---|---|---|
+| `gnn` - `baseline` | **+0.108** (+0.047, +0.186) | **+0.150** (+0.100, +0.200) | 76/105 (72%) | p = 5.1e-06 |
+| `gnn` - `gnn_structonly` | **+0.090** (+0.033, +0.151) | +0.057 (+0.003, +0.110) | 60/105 (57%) | p = 0.17 |
+| `gnn_structonly` - `gnn_nomp` | +0.045 (-0.008, +0.098) | **+0.097** (+0.039, +0.155) | 73/105 (70%) | p = 7.8e-05 |
+| `gnn_structonly` - `baseline` | +0.018 (-0.072, +0.113) | **+0.093** (+0.022, +0.165) | 66/105 (63%) | p = 0.011 |
+
+Reproduce any row with `python -m scripts.compare_runs --a runs/X --b runs/Y`.
+
+### What this decomposes to
+
+**Globally, structure and sequence are interchangeable.** Structure plus residue
+identity scores 0.451 against the sequence baseline's 0.433, and the paired
+difference is +0.018 with P(delta <= 0) = 0.35. Two entirely different feature
+sets, statistically indistinguishable.
+
+**Within a complex, structure is clearly better.** The same pair differs by
++0.093 per-complex, better on 63% of complexes, sign test p = 0.011.
+
+**Message passing contributes only within complexes.** `gnn_structonly` over
+`gnn_nomp` is +0.045 globally with a CI spanning zero, but +0.097 per-complex
+on 70% of complexes at p = 7.8e-05. Interface geometry helps rank mutations at
+one site; it does not help judge which interfaces are generally sensitive.
+
+So: **ESM-2 identifies which interfaces are mutation-sensitive, and geometry
+identifies which mutation within one.** The global metric mostly measures the
+first, which is why most of this file reports both.
+
+### One result that does not hold up as cleanly
+
+`gnn` over `gnn_structonly` per-complex: the bootstrap CI excludes zero
+(+0.003 lower bound) while the sign test does not (60/105, p = 0.17). The mean
+improves but the win rate barely beats chance, so the gain comes from larger
+improvements on a subset of complexes rather than a broad advantage. Adding the
+sequence delta to a structural model helps globally (+0.090, clearly) and helps
+per-complex on average but not reliably.
+
+### Leakage inflates the within-complex metric most
+
+`baseline_random` -- the same baseline under random splitting -- scores 0.393
+per-complex against the honest 0.260. Leakage adds +0.133 there, against +0.200
+globally, but in relative terms it inflates the within-complex figure by 51%.
+A leaky evaluation flatters precisely the metric that matters for the use case.
+
+## 10. Open items
 
 - ~~Gaussian NLL head~~ — done, negative on this representation (section 7).
   Re-test on the GNN against the same 0.25 threshold.
@@ -351,8 +420,8 @@ than switched once it became clear which model it favoured.
 - `predict.py`: the holdout has never been scored. Deliberate — it stays sealed
   until model selection is done.
 - ~~Interface GNN~~ — done, section 8: 0.541 global, 0.409 per-complex.
-- Ablations: structure-only (no ESM features anywhere), 10 A interface shell,
-  heteroscedastic GNN.
+- ~~Ablations: structure-only, no-message-passing~~ — done, section 9.
+- Remaining ablations: 10 A interface shell, heteroscedastic GNN.
 - ESM-2 + LoRA.
 - Sensitivity check: drop the 11 ambiguous complexes and confirm metrics hold.
 

@@ -41,27 +41,44 @@ def point_metrics(y: np.ndarray, yhat: np.ndarray) -> PointMetrics:
     )
 
 
-def per_complex_spearman(y, yhat, complex_keys, *, min_n: int = 10) -> dict:
-    """Spearman within each complex, then averaged.
+def per_complex_spearman(y, yhat, complex_keys, *, min_n: int = 10,
+                         n_boot: int = 1000, seed: int = 0) -> dict:
+    """Spearman within each complex, then averaged, with a bootstrap CI.
 
     Report this next to the global number. Global Spearman is partly driven by
     between-complex variation in mean ddG, which a model can get right without
     ranking mutations within any single interface -- the thing an antibody
     engineer actually cares about.
+
+    The CI resamples COMPLEXES, not records: the quantity is a mean over
+    complexes, so the complex is the unit of variation. Resampling records
+    would understate the interval badly, since records within one interface are
+    far from independent.
     """
     import pandas as pd
+
     df = pd.DataFrame({"y": y, "yhat": yhat, "key": complex_keys})
     rhos = []
-    for key, g in df.groupby("key"):
+    for _key, g in df.groupby("key"):
         if len(g) >= min_n and g["y"].nunique() > 1:
             rhos.append(stats.spearmanr(g["y"], g["yhat"]).statistic)
     rhos = np.asarray(rhos, float)
     rhos = rhos[np.isfinite(rhos)]
-    return {
+
+    out = {
         "n_complexes": int(len(rhos)),
         "mean_spearman": float(rhos.mean()) if len(rhos) else float("nan"),
         "median_spearman": float(np.median(rhos)) if len(rhos) else float("nan"),
+        "mean_spearman_ci95": None,
     }
+    if len(rhos) >= 5:
+        rng = np.random.default_rng(seed)
+        boots = np.array([
+            rhos[rng.integers(0, len(rhos), len(rhos))].mean() for _ in range(n_boot)
+        ])
+        out["mean_spearman_ci95"] = [float(np.percentile(boots, 2.5)),
+                                     float(np.percentile(boots, 97.5))]
+    return out
 
 
 def empirical_coverage(y, lower, upper) -> float:

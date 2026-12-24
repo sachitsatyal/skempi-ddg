@@ -159,3 +159,78 @@ def test_heteroscedastic_sigma_is_larger_than_seed_spread_alone():
     _m, epistemic_only = ensemble_statistics(preds)
     _m2, total = ensemble_statistics(preds, log_vars)
     assert total.mean() > 5 * epistemic_only.mean()
+
+
+# --- per-complex Spearman -------------------------------------------------
+
+def test_per_complex_ci_resamples_complexes_not_records():
+    """The statistic is a mean over complexes, so the complex is the unit of
+    variation. Resampling records would give a spuriously tight interval,
+    because mutations within one interface are not independent."""
+    from src.calibration.metrics import per_complex_spearman
+
+    rng = np.random.default_rng(0)
+    y, yhat, keys = [], [], []
+    for c in range(40):                      # 40 complexes x 20 mutations
+        base = rng.normal(0, 2, 20)
+        noise = rng.normal(0, 1.0, 20)
+        y.extend(base)
+        yhat.extend(base + noise)
+        keys.extend([f"C{c}"] * 20)
+
+    rep = per_complex_spearman(y, yhat, keys, n_boot=300)
+    assert rep["n_complexes"] == 40
+    lo, hi = rep["mean_spearman_ci95"]
+    assert lo < rep["mean_spearman"] < hi
+    # 40 complexes is few: the interval should be visibly wide, not hairline.
+    assert hi - lo > 0.02
+
+
+def test_per_complex_ignores_complexes_below_min_n():
+    from src.calibration.metrics import per_complex_spearman
+
+    rng = np.random.default_rng(1)
+    y, yhat, keys = [], [], []
+    for c in range(10):
+        n = 20 if c < 6 else 3               # 4 complexes too small to count
+        base = rng.normal(0, 2, n)
+        y.extend(base)
+        yhat.extend(base + rng.normal(0, 1, n))
+        keys.extend([f"C{c}"] * n)
+
+    rep = per_complex_spearman(y, yhat, keys, min_n=10, n_boot=100)
+    assert rep["n_complexes"] == 6
+
+
+def test_per_complex_ci_is_none_when_too_few_complexes():
+    from src.calibration.metrics import per_complex_spearman
+
+    rng = np.random.default_rng(2)
+    y, yhat, keys = [], [], []
+    for c in range(3):
+        base = rng.normal(0, 2, 20)
+        y.extend(base)
+        yhat.extend(base + rng.normal(0, 1, 20))
+        keys.extend([f"C{c}"] * 20)
+
+    rep = per_complex_spearman(y, yhat, keys, n_boot=100)
+    assert rep["n_complexes"] == 3
+    assert rep["mean_spearman_ci95"] is None
+
+
+def test_per_complex_detects_a_better_model():
+    from src.calibration.metrics import per_complex_spearman
+
+    rng = np.random.default_rng(3)
+    y, good, bad, keys = [], [], [], []
+    for c in range(30):
+        base = rng.normal(0, 2, 25)
+        y.extend(base)
+        good.extend(base + rng.normal(0, 0.5, 25))
+        bad.extend(base + rng.normal(0, 3.0, 25))
+        keys.extend([f"C{c}"] * 25)
+
+    g = per_complex_spearman(y, good, keys, n_boot=300)
+    b = per_complex_spearman(y, bad, keys, n_boot=300)
+    assert g["mean_spearman"] > b["mean_spearman"]
+    assert g["mean_spearman_ci95"][0] > b["mean_spearman_ci95"][1]

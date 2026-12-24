@@ -139,3 +139,39 @@ def test_regularised_config_is_far_smaller_than_the_first_attempt():
     n_reg = sum(p.numel() for p in regularised.parameters())
     assert n_original > 900_000
     assert n_reg < n_original / 2
+
+
+def test_zero_layers_means_no_message_passing():
+    """The gnn_nomp control: same features and pooling, no graph propagation.
+    Must construct and run rather than erroring on an empty conv stack."""
+    from src.models.gnn import InterfaceGNN
+
+    model = InterfaceGNN(in_dim=42, hidden=16, n_layers=0, global_dim=0)
+    assert len(model.convs) == 0
+    assert len(model.norms) == 0
+
+    class FakeData:
+        pass
+
+    data = FakeData()
+    data.x = torch.zeros(6, 42)
+    data.x[0, 40] = 1.0                      # one mutated node in graph 0
+    data.edge_index = torch.zeros((2, 0), dtype=torch.long)
+    data.edge_attr = torch.zeros((0, 1))
+    data.batch = torch.tensor([0, 0, 0, 1, 1, 1])
+
+    model.eval()
+    with torch.no_grad():
+        out = model(data)
+    assert out.shape == (2,)
+    assert torch.isfinite(out).all()
+
+
+def test_zero_layer_model_is_much_smaller():
+    from src.models.gnn import InterfaceGNN
+
+    with_mp = InterfaceGNN(in_dim=42, hidden=128, n_layers=2, global_dim=0)
+    without = InterfaceGNN(in_dim=42, hidden=128, n_layers=0, global_dim=0)
+    n_with = sum(p.numel() for p in with_mp.parameters())
+    n_without = sum(p.numel() for p in without.parameters())
+    assert n_without < n_with

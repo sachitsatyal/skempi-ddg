@@ -15,7 +15,11 @@
   "oof_per_complex": {
     "n_complexes": 105,
     "mean_spearman": 0.2595199797149062,
-    "median_spearman": 0.2846921637660083
+    "median_spearman": 0.2846921637660083,
+    "mean_spearman_ci95": [
+      0.20307615831228099,
+      0.3195447596193399
+    ]
   },
   "oof_uncertainty": {
     "raw_rho": 0.21722305413959225,
